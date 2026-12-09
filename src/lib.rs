@@ -301,6 +301,77 @@ fn convert(
 
 use intentumdiff_plugin_sdk::ts_convert::convert_semantic_classed;
 
+/// Deepest tree-sitter tree the recursive CST conversion will walk. Some inputs nest one
+/// level per character or line (`[[[[`, `((((`), and a few thousand levels overflow the
+/// stack, which in the Wasm sandbox is a trap rather than an error. Real files nest far less.
+const MAX_TREE_DEPTH: usize = 256;
+
+/// Deepest JSON nesting the host reads back from a plugin (serde_json's default recursion
+/// limit). A deeper tree is reported as an error envelope instead of output the host rejects.
+const MAX_OUTPUT_JSON_DEPTH: usize = 128;
+
+fn error_envelope(message: &str) -> String {
+    serde_json::json!({ "error": message }).to_string()
+}
+
+/// Depth of the tree-sitter tree, measured without recursion.
+fn tree_depth(root: tree_sitter::Node<'_>) -> usize {
+    let mut cursor = root.walk();
+    let (mut depth, mut max) = (1usize, 1usize);
+    loop {
+        if cursor.goto_first_child() {
+            depth += 1;
+            max = max.max(depth);
+            continue;
+        }
+        loop {
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            if !cursor.goto_parent() {
+                return max;
+            }
+            depth -= 1;
+        }
+    }
+}
+
+/// Nesting depth of serialised JSON (strings skipped).
+fn json_depth(text: &str) -> usize {
+    let (mut depth, mut max, mut in_string, mut escaped) = (0usize, 0usize, false, false);
+    for byte in text.bytes() {
+        if in_string {
+            match byte {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+        } else {
+            match byte {
+                b'"' => in_string = true,
+                b'[' | b'{' => {
+                    depth += 1;
+                    max = max.max(depth);
+                }
+                b']' | b'}' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
+    max
+}
+
+fn bounded_output(json: String) -> String {
+    let depth = json_depth(&json);
+    if depth > MAX_OUTPUT_JSON_DEPTH {
+        return error_envelope(&format!(
+            "Groovy semantic tree nests {depth} JSON levels deep (limit {MAX_OUTPUT_JSON_DEPTH})"
+        ));
+    }
+    json
+}
+
 fn parse_source(source: &str) -> Result<CstNode, String> {
     let mut parser = tree_sitter::Parser::new();
     let lang = tree_sitter_groovy::LANGUAGE.into();
@@ -310,21 +381,42 @@ fn parse_source(source: &str) -> Result<CstNode, String> {
     let tree = parser
         .parse(source, None)
         .ok_or_else(|| "Parse failed".to_string())?;
+    let depth = tree_depth(tree.root_node());
+    if depth > MAX_TREE_DEPTH {
+        return Err(format!("Groovy syntax tree nests {depth} levels deep (limit {MAX_TREE_DEPTH})"));
+    }
     Ok(node_to_cst(tree.root_node(), source.as_bytes()))
+}
+
+/// The tree for empty or whitespace-only input: the grammar's root with no children. The
+/// SDK conformance suite requires a real tree here, not an error envelope.
+fn empty_root(root: &CstNode) -> SemanticNode {
+    SemanticNodeBuilder::new(
+        "0",
+        &root.node_type,
+        &root.node_type,
+        root.start_line,
+        root.start_col,
+        root.end_line,
+        root.end_col,
+        "",
+    )
+    .build()
 }
 
 fn process_impl(source: &str) -> String {
     let root: CstNode = match parse_source(source) {
         Ok(n) => n,
-        Err(e) => return format!(r#"{{\"error\":\"{}\"}}"#, e),
+        Err(e) => return error_envelope(&e),
     };
     let mut memo: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
     let sem = match convert(&root, "0", None, &mut memo) {
         Some(n) => n,
+        None if source.trim().is_empty() => empty_root(&root),
         None => return r#"{"error":"Empty semantic tree"}"#.to_string(),
     };
     match serde_json::to_string(&sem) {
-        Ok(s) => s,
+        Ok(s) => bounded_output(s),
         Err(e) => format!(r#"{{"error":"Serialisation error: {}"}}"#, e),
     }
 }
@@ -378,6 +470,31 @@ export!(GroovyParser);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn compliance_process(source: &str) -> String {
+        GroovyParser::process(source.to_string(), "groovy".to_string(), String::new())
+    }
+
+    fn compliance_detect(filename: &str, content: &str) -> String {
+        GroovyParser::detect_language(filename.to_string(), content.to_string())
+    }
+
+    intentumdiff_plugin_sdk::plugin_compliance_tests! {
+        process: compliance_process,
+        detect_fn: compliance_detect,
+        detect_cases: [
+            ("code.groovy", "", "groovy"),
+            ("notes.unrecognised-extension", "", ""),
+        ],
+        grammar_id: "groovy",
+        language_ids: ["groovy"],
+        samples: [
+            &GroovyParser::example("groovy".to_string()).old,
+            &GroovyParser::example("groovy".to_string()).new,
+        ],
+        exported_grammar_id: GroovyParser::grammar_id,
+        exported_language_ids: GroovyParser::language_ids,
+    }
     use crate::exports::intentdiff::plugin::parser::Guest;
     use intentumdiff_plugin_sdk::testing as t;
 
@@ -575,5 +692,44 @@ mod tests {
         // "é" is two UTF-8 bytes, so the `+` sits at byte column 13, not char column 12.
         let f = all_facts("println(\"é\" + 1)\n");
         assert!(has(&f, "operator", "+", [0, 13, 0, 14]), "{f:?}");
+    }
+}
+
+#[cfg(test)]
+mod depth_limit_tests {
+    use super::*;
+
+    fn error_of(out: &str) -> Option<String> {
+        let v: serde_json::Value = serde_json::from_str(out).expect("valid JSON");
+        v.get("error").and_then(|e| e.as_str()).map(str::to_string)
+    }
+
+    #[test]
+    fn deeply_nested_input_is_an_error_not_a_stack_overflow() {
+        for input in ["[".repeat(5_000), "(".repeat(5_000), "{".repeat(5_000), "- ".repeat(5_000), "x\n".repeat(5_000)] {
+            let out = process_impl(&input);
+            serde_json::from_str::<serde_json::Value>(&out).expect("valid JSON");
+        }
+        for (open, close) in [("[", "]"), ("(", ")"), ("{", "}")] {
+            let balanced = format!("{}{}", open.repeat(5_000), close.repeat(5_000));
+            let out = process_impl(&balanced);
+            assert!(json_depth(&out) <= MAX_OUTPUT_JSON_DEPTH, "{open}: depth {}", json_depth(&out));
+            if let Some(message) = error_of(&out) {
+                assert!(!message.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn output_the_host_cannot_read_is_an_error_envelope() {
+        let input = format!("{}{}", "[{".repeat(128), "}]".repeat(128));
+        let out = process_impl(&input);
+        assert!(json_depth(&out) <= MAX_OUTPUT_JSON_DEPTH, "depth {}", json_depth(&out));
+    }
+
+    #[test]
+    fn json_depth_skips_strings() {
+        assert_eq!(json_depth(r#"{"a":["[[[{"]}"#), 2);
+        assert_eq!(json_depth(r#"{"a":"\"[["}"#), 1);
     }
 }
