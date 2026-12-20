@@ -139,6 +139,11 @@ fn is_operator_token(parent_kind: &str, child: &tree_sitter::Node<'_>, source: &
 /// that operator tokens of `OPERATOR_KINDS` survive as `operator` leaves in source order.
 fn node_to_cst(node: tree_sitter::Node<'_>, source: &[u8]) -> CstNode {
     let kind = node.kind();
+    if kind == "formal_parameters" && node.has_error() {
+        if let Some(rebuilt) = untyped_formal_parameters(node, source) {
+            return rebuilt;
+        }
+    }
     let children: Vec<CstNode> = (0..node.child_count())
         .filter_map(|i| node.child(i))
         .filter_map(|child| {
@@ -185,6 +190,137 @@ fn node_to_cst(node: tree_sitter::Node<'_>, source: &[u8]) -> CstNode {
         end_col: node.end_position().column as u32,
         children,
     }
+}
+
+/// (row, UTF-8 byte column) of byte `offset` in `source`.
+fn position_at(source: &[u8], offset: usize) -> (u32, u32) {
+    let before = &source[..offset];
+    let row = before.iter().filter(|b| **b == b'\n').count();
+    let line_start = before
+        .iter()
+        .rposition(|b| *b == b'\n')
+        .map_or(0, |i| i + 1);
+    (row as u32, (offset - line_start) as u32)
+}
+
+fn leaf(node_type: &str, source: &[u8], start: usize, end: usize) -> CstNode {
+    let (start_line, start_col) = position_at(source, start);
+    let (end_line, end_col) = position_at(source, end);
+    CstNode {
+        node_type: node_type.to_string(),
+        named: true,
+        text: Some(String::from_utf8_lossy(&source[start..end]).into_owned()),
+        start_line,
+        start_col,
+        end_line,
+        end_col,
+        children: Vec::new(),
+    }
+}
+
+/// tree-sitter-groovy 0.1.2 cannot parse untyped parameters, idiomatic Groovy: `(a, b)` comes
+/// out as ONE `formal_parameter` (type `a`, an ERROR, name `b`) and `(name)` as a bare ERROR,
+/// so the first parameter vanished and renames were misreported (core playground sweep).
+/// Rebuild the list from its source: split at top-level commas, and per parameter take the last
+/// word before any `=` default as the name and the words before it (minus modifiers and
+/// annotations) as the type. None when the text is not a plain parenthesised list.
+fn untyped_formal_parameters(node: tree_sitter::Node<'_>, source: &[u8]) -> Option<CstNode> {
+    let (start, end) = (node.start_byte(), node.end_byte());
+    let text = std::str::from_utf8(&source[start..end]).ok()?;
+    if !(text.starts_with('(') && text.ends_with(')')) {
+        return None;
+    }
+    // Top-level segments of the inside, as byte ranges into `source`.
+    let mut segments = Vec::new();
+    let (mut depth, mut quote, mut seg_start) = (0i32, None::<char>, 1usize);
+    for (i, ch) in text.char_indices().skip(1) {
+        if i == text.len() - 1 {
+            segments.push((start + seg_start, start + i));
+            break;
+        }
+        match (quote, ch) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(ch),
+            (None, '(' | '[' | '{' | '<') => depth += 1,
+            (None, ')' | ']' | '}' | '>') => depth -= 1,
+            (None, ',') if depth == 0 => {
+                segments.push((start + seg_start, start + i));
+                seg_start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let mut parameters = Vec::new();
+    for (seg_start, seg_end) in segments {
+        let segment = std::str::from_utf8(&source[seg_start..seg_end]).ok()?;
+        let declaration = segment.split('=').next().unwrap_or("");
+        // Words with their byte offsets inside the segment.
+        let mut words = Vec::new();
+        let mut word_start = None;
+        for (i, ch) in declaration.char_indices().chain([(declaration.len(), ' ')]) {
+            match (word_start, ch.is_whitespace()) {
+                (None, false) => word_start = Some(i),
+                (Some(w), true) => {
+                    words.push((w, i));
+                    word_start = None;
+                }
+                _ => {}
+            }
+        }
+        let words: Vec<(usize, usize)> = words
+            .into_iter()
+            .filter(|(a, b)| {
+                let w = &declaration[*a..*b];
+                !w.starts_with('@') && w != "final"
+            })
+            .collect();
+        let Some(&(name_start, name_end)) = words.last() else {
+            if segment.trim().is_empty() {
+                continue;
+            }
+            return None;
+        };
+        let name = declaration[name_start..name_end].trim_start_matches("...");
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+        {
+            return None;
+        }
+        let name_start = name_end - name.len();
+        let mut children = Vec::new();
+        if let (Some(&(type_start, _)), true) = (words.first(), words.len() > 1) {
+            let type_end = words[words.len() - 2].1;
+            children.push(leaf(
+                "type_identifier",
+                source,
+                seg_start + type_start,
+                seg_start + type_end,
+            ));
+        }
+        children.push(leaf(
+            "identifier",
+            source,
+            seg_start + name_start,
+            seg_start + name_end,
+        ));
+        let first = words.first().map_or(name_start, |w| w.0);
+        let mut parameter = leaf(
+            "formal_parameter",
+            source,
+            seg_start + first,
+            seg_start + name_end,
+        );
+        parameter.text = None;
+        parameter.children = children;
+        parameters.push(parameter);
+    }
+    let mut list = leaf("formal_parameters", source, start, end);
+    list.text = None;
+    list.children = parameters;
+    Some(list)
 }
 
 /// The operator text of an operator-bearing expression (its first `operator` leaf).
@@ -383,7 +519,9 @@ fn parse_source(source: &str) -> Result<CstNode, String> {
         .ok_or_else(|| "Parse failed".to_string())?;
     let depth = tree_depth(tree.root_node());
     if depth > MAX_TREE_DEPTH {
-        return Err(format!("Groovy syntax tree nests {depth} levels deep (limit {MAX_TREE_DEPTH})"));
+        return Err(format!(
+            "Groovy syntax tree nests {depth} levels deep (limit {MAX_TREE_DEPTH})"
+        ));
     }
     Ok(node_to_cst(tree.root_node(), source.as_bytes()))
 }
@@ -592,6 +730,64 @@ mod tests {
             .any(|(t, l, s)| t == ty && l == label && *s == span)
     }
 
+    fn parameters(f: &[(String, String, [u64; 4])]) -> Vec<(String, [u64; 4])> {
+        f.iter()
+            .filter(|(t, _, _)| t == "formal_parameter")
+            .map(|(_, l, s)| (l.clone(), *s))
+            .collect()
+    }
+
+    /// tree-sitter-groovy reads `(a, b)` as one parameter typed `a` and `(name)` as an ERROR;
+    /// every untyped parameter must come out as its own `formal_parameter`.
+    #[test]
+    fn untyped_parameters_are_each_a_formal_parameter() {
+        let f = all_facts("def add(a, b) {\n    return a + b\n}\n");
+        assert_eq!(
+            parameters(&f),
+            vec![
+                ("a".to_string(), [0, 8, 0, 9]),
+                ("b".to_string(), [0, 11, 0, 12])
+            ],
+            "{f:?}"
+        );
+        assert!(has(&f, "identifier", "a", [0, 8, 0, 9]), "{f:?}");
+        assert!(!f.iter().any(|(t, _, _)| t == "ERROR"), "{f:?}");
+
+        let f = all_facts("def greet(name) {\n    println name\n}\n");
+        assert_eq!(
+            parameters(&f),
+            vec![("name".to_string(), [0, 10, 0, 14])],
+            "{f:?}"
+        );
+    }
+
+    #[test]
+    fn mixed_typed_and_untyped_parameters_are_all_kept() {
+        let f = all_facts("def f(String s, n, Map<String, Integer> m = [:]) {\n}\n");
+        let names: Vec<String> = parameters(&f).into_iter().map(|(l, _)| l).collect();
+        assert_eq!(names, vec!["s", "n", "m"], "{f:?}");
+        // The parameter spans cover their declared types (projection keeps names, not types).
+        assert!(has(&f, "formal_parameter", "s", [0, 6, 0, 14]), "{f:?}");
+        assert!(has(&f, "formal_parameter", "m", [0, 19, 0, 41]), "{f:?}");
+    }
+
+    #[test]
+    fn fully_typed_parameters_are_unchanged() {
+        let f = all_facts("def add(int a, int b) {\n    return a + b\n}\n");
+        assert_eq!(
+            parameters(&f)
+                .into_iter()
+                .map(|(l, _)| l)
+                .collect::<Vec<_>>(),
+            vec!["a", "b"],
+            "{f:?}"
+        );
+        assert!(
+            has(&f, "formal_parameter", "a", [0, 8, 0, 13]),
+            "grammar's own typed nodes: {f:?}"
+        );
+    }
+
     const LITERAL_OLD: &str = "def answer() { return 1 }\nprintln answer()\n";
     const LITERAL_NEW: &str = "def answer() { return 2 }\nprintln answer()\n";
     const OPERATOR_OLD: &str = "println(6 + 2)\n";
@@ -706,14 +902,24 @@ mod depth_limit_tests {
 
     #[test]
     fn deeply_nested_input_is_an_error_not_a_stack_overflow() {
-        for input in ["[".repeat(5_000), "(".repeat(5_000), "{".repeat(5_000), "- ".repeat(5_000), "x\n".repeat(5_000)] {
+        for input in [
+            "[".repeat(5_000),
+            "(".repeat(5_000),
+            "{".repeat(5_000),
+            "- ".repeat(5_000),
+            "x\n".repeat(5_000),
+        ] {
             let out = process_impl(&input);
             serde_json::from_str::<serde_json::Value>(&out).expect("valid JSON");
         }
         for (open, close) in [("[", "]"), ("(", ")"), ("{", "}")] {
             let balanced = format!("{}{}", open.repeat(5_000), close.repeat(5_000));
             let out = process_impl(&balanced);
-            assert!(json_depth(&out) <= MAX_OUTPUT_JSON_DEPTH, "{open}: depth {}", json_depth(&out));
+            assert!(
+                json_depth(&out) <= MAX_OUTPUT_JSON_DEPTH,
+                "{open}: depth {}",
+                json_depth(&out)
+            );
             if let Some(message) = error_of(&out) {
                 assert!(!message.is_empty());
             }
@@ -724,7 +930,11 @@ mod depth_limit_tests {
     fn output_the_host_cannot_read_is_an_error_envelope() {
         let input = format!("{}{}", "[{".repeat(128), "}]".repeat(128));
         let out = process_impl(&input);
-        assert!(json_depth(&out) <= MAX_OUTPUT_JSON_DEPTH, "depth {}", json_depth(&out));
+        assert!(
+            json_depth(&out) <= MAX_OUTPUT_JSON_DEPTH,
+            "depth {}",
+            json_depth(&out)
+        );
     }
 
     #[test]
