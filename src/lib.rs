@@ -256,7 +256,8 @@ fn untyped_formal_parameters(node: tree_sitter::Node<'_>, source: &[u8]) -> Opti
             // starts one (`HashMap<String, V>`, `ArrayList<>`); `x < 1` stays a comparison.
             (None, '<')
                 if prev.is_ascii_alphanumeric()
-                    && (next.is_ascii_uppercase() || matches!(next, b'?' | b'>')) =>
+                    && (next.is_ascii_uppercase() || matches!(next, b'?' | b'>'))
+                    && closes_type_arguments(&bytes[i + 1..]) =>
             {
                 depth += 1;
                 default_generics += 1;
@@ -363,6 +364,28 @@ fn untyped_formal_parameters(node: tree_sitter::Node<'_>, source: &[u8]) -> Opti
     list.text = None;
     list.children = parameters;
     Some(list)
+}
+
+/// Whether the text after a `<` closes as type arguments: a matching `>` reached through only
+/// names, `,`, `.`, `?`, `[]`, spaces and nested `<...>`. `x<MAX, int c = 2` meets `=` first, so it
+/// is a comparison.
+fn closes_type_arguments(rest: &[u8]) -> bool {
+    let mut depth = 1;
+    for &b in rest {
+        match b {
+            b'<' => depth += 1,
+            b'>' => {
+                depth -= 1;
+                if depth == 0 {
+                    return true;
+                }
+            }
+            b'_' | b',' | b'.' | b'?' | b'[' | b']' | b' ' | b'\t' => {}
+            b if b.is_ascii_alphanumeric() => {}
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// The outermost named, error-free nodes under `node` lying wholly inside `lo..hi`.
@@ -866,6 +889,10 @@ mod tests {
     #[test]
     fn generic_type_arguments_in_a_default_keep_their_comma() {
         let f = all_facts("def f(a, b = new HashMap<String, Integer>(), c = x < y) {}\n");
+        let names: Vec<String> = parameters(&f).into_iter().map(|(l, _)| l).collect();
+        assert_eq!(names, vec!["a", "b", "c"], "{f:?}");
+        // Codex review on #9: a comparison with an uppercase name is not type arguments.
+        let f = all_facts("def f(a, int b = x<MAX, int c = 2) {}\n");
         let names: Vec<String> = parameters(&f).into_iter().map(|(l, _)| l).collect();
         assert_eq!(names, vec!["a", "b", "c"], "{f:?}");
     }
