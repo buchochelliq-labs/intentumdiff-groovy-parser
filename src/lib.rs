@@ -235,6 +235,7 @@ fn untyped_formal_parameters(node: tree_sitter::Node<'_>, source: &[u8]) -> Opti
     // comparisons (`b = x < 1`) and must not hide the next comma.
     let mut segments = Vec::new();
     let (mut depth, mut quote, mut seg_start, mut in_default) = (0i32, None::<char>, 1usize, false);
+    let mut default_generics = 0i32;
     let bytes = text.as_bytes();
     for (i, ch) in text.char_indices().skip(1) {
         if i == text.len() - 1 {
@@ -251,6 +252,19 @@ fn untyped_formal_parameters(node: tree_sitter::Node<'_>, source: &[u8]) -> Opti
             (None, ')' | ']' | '}') => depth -= 1,
             (None, '<') if !in_default => depth += 1,
             (None, '>') if !in_default => depth -= 1,
+            // In a default value `<` opens type arguments only when it hugs a type name and
+            // starts one (`HashMap<String, V>`, `ArrayList<>`); `x < 1` stays a comparison.
+            (None, '<')
+                if prev.is_ascii_alphanumeric()
+                    && (next.is_ascii_uppercase() || matches!(next, b'?' | b'>')) =>
+            {
+                depth += 1;
+                default_generics += 1;
+            }
+            (None, '>') if default_generics > 0 => {
+                depth -= 1;
+                default_generics -= 1;
+            }
             (None, '=')
                 if depth == 0 && next != b'=' && !matches!(prev, b'=' | b'!' | b'<' | b'>') =>
             {
@@ -260,6 +274,7 @@ fn untyped_formal_parameters(node: tree_sitter::Node<'_>, source: &[u8]) -> Opti
                 segments.push((start + seg_start, start + i));
                 seg_start = i + 1;
                 in_default = false;
+                default_generics = 0;
             }
             _ => {}
         }
@@ -843,6 +858,14 @@ mod tests {
     #[test]
     fn comparison_in_a_default_keeps_later_parameters() {
         let f = all_facts("def f(a, int b = x < 1, int c = 2) {}\n");
+        let names: Vec<String> = parameters(&f).into_iter().map(|(l, _)| l).collect();
+        assert_eq!(names, vec!["a", "b", "c"], "{f:?}");
+    }
+
+    /// Codex review on #8: type arguments inside a default value still nest.
+    #[test]
+    fn generic_type_arguments_in_a_default_keep_their_comma() {
+        let f = all_facts("def f(a, b = new HashMap<String, Integer>(), c = x < y) {}\n");
         let names: Vec<String> = parameters(&f).into_iter().map(|(l, _)| l).collect();
         assert_eq!(names, vec!["a", "b", "c"], "{f:?}");
     }
