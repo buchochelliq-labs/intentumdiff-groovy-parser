@@ -231,22 +231,35 @@ fn untyped_formal_parameters(node: tree_sitter::Node<'_>, source: &[u8]) -> Opti
         return None;
     }
     // Top-level segments of the inside, as byte ranges into `source`.
+    // `<`/`>` nest only in a declaration's type (`Map<K, V>`); in a default value they are
+    // comparisons (`b = x < 1`) and must not hide the next comma.
     let mut segments = Vec::new();
-    let (mut depth, mut quote, mut seg_start) = (0i32, None::<char>, 1usize);
+    let (mut depth, mut quote, mut seg_start, mut in_default) = (0i32, None::<char>, 1usize, false);
+    let bytes = text.as_bytes();
     for (i, ch) in text.char_indices().skip(1) {
         if i == text.len() - 1 {
             segments.push((start + seg_start, start + i));
             break;
         }
+        let prev = bytes[i - 1];
+        let next = bytes.get(i + 1).copied().unwrap_or(b' ');
         match (quote, ch) {
             (Some(q), c) if c == q => quote = None,
             (Some(_), _) => {}
             (None, '"' | '\'') => quote = Some(ch),
-            (None, '(' | '[' | '{' | '<') => depth += 1,
-            (None, ')' | ']' | '}' | '>') => depth -= 1,
+            (None, '(' | '[' | '{') => depth += 1,
+            (None, ')' | ']' | '}') => depth -= 1,
+            (None, '<') if !in_default => depth += 1,
+            (None, '>') if !in_default => depth -= 1,
+            (None, '=')
+                if depth == 0 && next != b'=' && !matches!(prev, b'=' | b'!' | b'<' | b'>') =>
+            {
+                in_default = true
+            }
             (None, ',') if depth == 0 => {
                 segments.push((start + seg_start, start + i));
                 seg_start = i + 1;
+                in_default = false;
             }
             _ => {}
         }
@@ -307,12 +320,26 @@ fn untyped_formal_parameters(node: tree_sitter::Node<'_>, source: &[u8]) -> Opti
             seg_start + name_end,
         ));
         let first = words.first().map_or(name_start, |w| w.0);
-        let mut parameter = leaf(
-            "formal_parameter",
-            source,
-            seg_start + first,
-            seg_start + name_end,
-        );
+        // A default value keeps the grammar's own expression nodes, so changing it still
+        // changes the parameter (`b = 1` -> `b = 2`).
+        let mut parameter_end = seg_start + name_end;
+        if let Some(eq) = segment.find('=') {
+            let (lo, hi) = (seg_start + eq + 1, seg_end);
+            let before = children.len();
+            nodes_within(node, lo, hi, source, &mut children);
+            if children.len() == before && !segment[eq + 1..].trim().is_empty() {
+                let trimmed = segment[eq + 1..].trim();
+                let offset = eq + 1 + segment[eq + 1..].find(trimmed).unwrap_or(0);
+                children.push(leaf(
+                    "expression",
+                    source,
+                    seg_start + offset,
+                    seg_start + offset + trimmed.len(),
+                ));
+            }
+            parameter_end = seg_start + segment.trim_end().len();
+        }
+        let mut parameter = leaf("formal_parameter", source, seg_start + first, parameter_end);
         parameter.text = None;
         parameter.children = children;
         parameters.push(parameter);
@@ -321,6 +348,30 @@ fn untyped_formal_parameters(node: tree_sitter::Node<'_>, source: &[u8]) -> Opti
     list.text = None;
     list.children = parameters;
     Some(list)
+}
+
+/// The outermost named, error-free nodes under `node` lying wholly inside `lo..hi`.
+fn nodes_within(
+    node: tree_sitter::Node<'_>,
+    lo: usize,
+    hi: usize,
+    source: &[u8],
+    out: &mut Vec<CstNode>,
+) {
+    for child in (0..node.named_child_count()).filter_map(|i| node.named_child(i)) {
+        if child.end_byte() <= lo || child.start_byte() >= hi {
+            continue;
+        }
+        if child.start_byte() >= lo
+            && child.end_byte() <= hi
+            && !child.is_error()
+            && !child.has_error()
+        {
+            out.push(node_to_cst(child, source));
+        } else {
+            nodes_within(child, lo, hi, source, out);
+        }
+    }
 }
 
 /// The operator text of an operator-bearing expression (its first `operator` leaf).
@@ -766,9 +817,9 @@ mod tests {
         let f = all_facts("def f(String s, n, Map<String, Integer> m = [:]) {\n}\n");
         let names: Vec<String> = parameters(&f).into_iter().map(|(l, _)| l).collect();
         assert_eq!(names, vec!["s", "n", "m"], "{f:?}");
-        // The parameter spans cover their declared types (projection keeps names, not types).
+        // The parameter spans cover their declared types and defaults.
         assert!(has(&f, "formal_parameter", "s", [0, 6, 0, 14]), "{f:?}");
-        assert!(has(&f, "formal_parameter", "m", [0, 19, 0, 41]), "{f:?}");
+        assert!(has(&f, "formal_parameter", "m", [0, 19, 0, 47]), "{f:?}");
     }
 
     #[test]
@@ -786,6 +837,25 @@ mod tests {
             has(&f, "formal_parameter", "a", [0, 8, 0, 13]),
             "grammar's own typed nodes: {f:?}"
         );
+    }
+
+    /// Codex review on #7: a comparison in a default value must not swallow the next parameter.
+    #[test]
+    fn comparison_in_a_default_keeps_later_parameters() {
+        let f = all_facts("def f(a, int b = x < 1, int c = 2) {}\n");
+        let names: Vec<String> = parameters(&f).into_iter().map(|(l, _)| l).collect();
+        assert_eq!(names, vec!["a", "b", "c"], "{f:?}");
+    }
+
+    /// Codex review on #7: the rebuilt parameter keeps its default, so a changed default
+    /// changes the tree.
+    #[test]
+    fn rebuilt_parameters_keep_their_default_values() {
+        let one = tree("def f(a, b = 1) {}\n");
+        let two = tree("def f(a, b = 2) {}\n");
+        assert_ne!(one, two);
+        let f = all_facts("def f(a, b = 1) {}\n");
+        assert!(f.iter().any(|(_, l, s)| l == "1" && s[1] == 13), "{f:?}");
     }
 
     const LITERAL_OLD: &str = "def answer() { return 1 }\nprintln answer()\n";
