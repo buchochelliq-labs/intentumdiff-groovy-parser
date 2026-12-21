@@ -110,6 +110,12 @@ const SEMANTIC_TYPES: &[&str] = &[
     "false",
     "null_literal",
     "identifier",
+    // Declared types, as the Java parser keeps them: without them `name` -> `String name`
+    // changes only a hash, and the review reports nothing.
+    "type_identifier",
+    "integral_type",
+    "floating_point_type",
+    "boolean_type",
 ];
 
 /// Expression kinds whose operator is an ANONYMOUS tree-sitter token. The shared SDK
@@ -848,6 +854,18 @@ mod tests {
             vec![("name".to_string(), [0, 10, 0, 14])],
             "{f:?}"
         );
+    }
+
+    /// Playground sweep: `greet(name)` -> `greet(String name)` was reported as nothing.
+    #[test]
+    fn declared_types_are_kept() {
+        let f = all_facts("def greet(String name) {\n}\nint add(int a, double b, boolean c) {\n}\n");
+        assert!(has(&f, "type_identifier", "String", [0, 10, 0, 16]), "{f:?}");
+        for (ty, label) in [("integral_type", "int"), ("floating_point_type", "double"), ("boolean_type", "boolean")] {
+            assert!(f.iter().any(|(t, l, _)| t == ty && l == label), "{ty}: {f:?}");
+        }
+        let untyped = all_facts("def greet(name) {\n}\n");
+        assert!(!untyped.iter().any(|(t, _, _)| t == "type_identifier"), "{untyped:?}");
     }
 
     #[test]
