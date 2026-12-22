@@ -140,6 +140,34 @@ fn is_operator_token(parent_kind: &str, child: &tree_sitter::Node<'_>, source: &
     !text.trim().is_empty() && !NON_OPERATOR_TOKENS.contains(&text)
 }
 
+/// One kind for every method. The grammar parses `def greet(name) { ... }` as a
+/// `function_definition` whose body is a `closure`, but `String greet(String name) { ... }` as a
+/// `method_declaration` whose body is a `block`, and which rule a typed method gets depends on
+/// what surrounds it. Typing a `def` method then read as a deleted method plus an inserted
+/// one. Both are projected as `method_declaration` with a `block` body.
+fn projected_kind<'a>(node: tree_sitter::Node<'a>) -> &'a str {
+    match node.kind() {
+        "function_definition" => "method_declaration",
+        "closure"
+            if node.parent().is_some_and(|parent| {
+                parent.kind() == "function_definition"
+                    && parent.child_by_field_name("body") == Some(node)
+            }) =>
+        {
+            "block"
+        }
+        kind => kind,
+    }
+}
+
+/// `def` declares no type. Inside a class the grammar reads it as a `type_identifier`, so
+/// `def size = 3` -> `int size = 3` was `Update type_identifier('def') -> integral_type('int')`;
+/// at the top level it is an anonymous token and never kept. Dropped everywhere, so a declared
+/// type added to a `def` declaration is an added type on every form.
+fn is_def_keyword(node: &tree_sitter::Node<'_>, source: &[u8]) -> bool {
+    node.kind() == "type_identifier" && node.utf8_text(source) == Ok("def")
+}
+
 /// Tree-sitter -> CstNode, identical to the SDK's `ts_convert::node_to_cst` (named
 /// children, 0-based rows, UTF-8 byte columns, text on leaves and literal kinds) except
 /// that operator tokens of `OPERATOR_KINDS` survive as `operator` leaves in source order.
@@ -153,7 +181,9 @@ fn node_to_cst(node: tree_sitter::Node<'_>, source: &[u8]) -> CstNode {
     let children: Vec<CstNode> = (0..node.child_count())
         .filter_map(|i| node.child(i))
         .filter_map(|child| {
-            if child.is_named() {
+            if is_def_keyword(&child, source) {
+                None
+            } else if child.is_named() {
                 Some(node_to_cst(child, source))
             } else if is_operator_token(kind, &child, source) {
                 Some(CstNode {
@@ -187,7 +217,7 @@ fn node_to_cst(node: tree_sitter::Node<'_>, source: &[u8]) -> CstNode {
     };
 
     CstNode {
-        node_type: kind.to_string(),
+        node_type: projected_kind(node).to_string(),
         named: node.is_named(),
         text,
         start_line: node.start_position().row as u32,
@@ -465,7 +495,7 @@ fn label_for(node: &CstNode) -> String {
                 }
             }
         }
-        "field_declaration" | "variable_declaration" => {
+        "field_declaration" | "variable_declaration" | "local_variable_declaration" => {
             for child in &node.children {
                 if child.node_type == "variable_declarator" {
                     for gc in &child.children {
@@ -834,6 +864,65 @@ mod tests {
 
     /// tree-sitter-groovy reads `(a, b)` as one parameter typed `a` and `(name)` as an ERROR;
     /// every untyped parameter must come out as its own `formal_parameter`.
+    // --- `def` and typed declarations project alike ------------------------------------
+
+    fn shape(src: &str) -> Vec<(String, String)> {
+        all_facts(src).into_iter().map(|(t, l, _)| (t, l)).collect()
+    }
+
+    fn without_types(shape: Vec<(String, String)>) -> Vec<(String, String)> {
+        shape
+            .into_iter()
+            .filter(|(t, _)| !matches!(t.as_str(), "type_identifier" | "integral_type"))
+            .collect()
+    }
+
+    #[test]
+    fn def_and_typed_methods_are_the_same_kind() {
+        let untyped = shape("def greet(name) {\n    return name\n}\n");
+        let typed = shape("String greet(String name) {\n    return name\n}\n");
+        assert!(
+            untyped.contains(&("method_declaration".into(), "greet".into())),
+            "{untyped:?}"
+        );
+        assert!(
+            !untyped
+                .iter()
+                .any(|(t, _)| t == "function_definition" || t == "closure"),
+            "{untyped:?}"
+        );
+        // The same tree once the declared types are set aside.
+        assert_eq!(without_types(typed), untyped);
+    }
+
+    #[test]
+    fn a_closure_inside_a_def_method_stays_a_closure() {
+        let f = shape("def run() {\n    [1, 2].each { x -> println x }\n}\n");
+        assert!(f.iter().any(|(t, _)| t == "closure"), "{f:?}");
+        assert!(f.iter().any(|(t, _)| t == "block"), "{f:?}");
+    }
+
+    #[test]
+    fn def_is_not_a_declared_type() {
+        let untyped = shape("class A {\n    def size = 3\n    def go() { return size }\n}\n");
+        let typed = shape("class A {\n    int size = 3\n    int go() { return size }\n}\n");
+        assert!(!untyped.iter().any(|(_, l)| l == "def"), "{untyped:?}");
+        assert_eq!(without_types(typed), untyped);
+    }
+
+    #[test]
+    fn local_declarations_are_labelled_by_their_name() {
+        let f = shape("def run() {\n    def count = 1\n    int n = 2\n}\n");
+        assert!(
+            f.contains(&("local_variable_declaration".into(), "count".into())),
+            "{f:?}"
+        );
+        assert!(
+            f.contains(&("local_variable_declaration".into(), "n".into())),
+            "{f:?}"
+        );
+    }
+
     #[test]
     fn untyped_parameters_are_each_a_formal_parameter() {
         let f = all_facts("def add(a, b) {\n    return a + b\n}\n");
@@ -859,13 +948,27 @@ mod tests {
     /// Playground sweep: `greet(name)` -> `greet(String name)` was reported as nothing.
     #[test]
     fn declared_types_are_kept() {
-        let f = all_facts("def greet(String name) {\n}\nint add(int a, double b, boolean c) {\n}\n");
-        assert!(has(&f, "type_identifier", "String", [0, 10, 0, 16]), "{f:?}");
-        for (ty, label) in [("integral_type", "int"), ("floating_point_type", "double"), ("boolean_type", "boolean")] {
-            assert!(f.iter().any(|(t, l, _)| t == ty && l == label), "{ty}: {f:?}");
+        let f =
+            all_facts("def greet(String name) {\n}\nint add(int a, double b, boolean c) {\n}\n");
+        assert!(
+            has(&f, "type_identifier", "String", [0, 10, 0, 16]),
+            "{f:?}"
+        );
+        for (ty, label) in [
+            ("integral_type", "int"),
+            ("floating_point_type", "double"),
+            ("boolean_type", "boolean"),
+        ] {
+            assert!(
+                f.iter().any(|(t, l, _)| t == ty && l == label),
+                "{ty}: {f:?}"
+            );
         }
         let untyped = all_facts("def greet(name) {\n}\n");
-        assert!(!untyped.iter().any(|(t, _, _)| t == "type_identifier"), "{untyped:?}");
+        assert!(
+            !untyped.iter().any(|(t, _, _)| t == "type_identifier"),
+            "{untyped:?}"
+        );
     }
 
     #[test]
