@@ -1,13 +1,14 @@
 //! Groovy parser plugin — full-parse mode.
 //!
 //! Handles `.groovy` and `.gradle` files.
-//! The plugin parses source with Tree-sitter inside Rust/Wasm.
+//! The plugin parses source with Tree-sitter inside Rust/Wasm. The grammar is
+//! dekobon/tree-sitter-groovy, vendored under `patches/`. `project` turns its tree into the names
+//! and the shape that the engine knows.
 
 use intentumdiff_plugin_sdk::{
-    cst::CstNode,
-    hash::structural_hash_with_memo,
-    tree::{SemanticNode, SemanticNodeBuilder},
+    cst::CstNode, hash::HashOptions, ts_convert::convert_semantic_classed_with,
 };
+use tree_sitter::Node;
 
 wit_bindgen::generate!({
     path: "wit/plugin.wit",
@@ -42,488 +43,443 @@ fn language_info_for(ids: Vec<String>) -> Vec<LanguageInfoRecord> {
 }
 struct GroovyParser;
 
-const TRIVIA: &[&str] = &["comment", "line_comment", "block_comment", "whitespace"];
+/// Comments. They are dropped before any label or hash is made.
+const TRIVIA: &[&str] = &["line_comment", "block_comment", "groovydoc_comment"];
 
-const SEMANTIC_TYPES: &[&str] = &[
-    // Root
-    "compilation_unit",
-    "script",
-    // Type declarations
-    "class_declaration",
-    "interface_declaration",
-    "enum_declaration",
-    "annotation_type_declaration",
-    "trait_declaration",
-    // Members
-    "method_declaration",
-    "constructor_declaration",
-    "field_declaration",
-    "enum_constant",
-    // Imports / package
-    "import_declaration",
-    "package_declaration",
-    // Closures
-    "closure",
-    "lambda_expression",
-    // Statements
-    "variable_declaration",
-    "assignment_expression",
-    "expression_statement",
-    "if_statement",
-    "for_statement",
-    "enhanced_for_statement",
-    "while_statement",
-    "do_while_statement",
-    "switch_statement",
-    "try_statement",
-    "catch_clause",
-    "finally_clause",
-    "return_statement",
-    "throw_statement",
-    "assert_statement",
-    "break_statement",
-    "continue_statement",
-    // Expressions
-    "method_call",
-    "method_invocation",
-    "object_creation_expression",
-    // Operator-bearing expressions: labelled by their operator token, which is kept as an
-    // `operator` leaf child (see `node_to_cst`) so `6 + 2` -> `6 - 2` is not style-only.
+/// Expressions that are named after their operator. The grammar has a kind for each family
+/// (`elvis_expression`, `spaceship_expression`, ...); the engine knows `binary_expression`, and an
+/// `operator` leaf says which one it is. So `a == b` -> `a === b` is one changed operator.
+const BINARY_KINDS: &[&str] = &[
     "binary_expression",
-    "unary_expression",
-    "update_expression",
-    "range_expression",
-    "operator",
-    // Literals. tree-sitter-groovy emits the Java-style numeric kinds and bare
-    // `true`/`false`; `integer_literal`/`boolean_literal` are kept for older grammars.
-    "string_literal",
-    "integer_literal",
-    "decimal_integer_literal",
-    "hex_integer_literal",
-    "octal_integer_literal",
-    "binary_integer_literal",
-    "decimal_floating_point_literal",
-    "hex_floating_point_literal",
-    "character_literal",
-    "boolean_literal",
-    "true",
-    "false",
-    "null_literal",
-    "identifier",
-    // Declared types, as the Java parser keeps them: without them `name` -> `String name`
-    // changes only a hash, and the review reports nothing.
+    "elvis_expression",
+    "identity_expression",
+    "instanceof_expression",
+    "logical_implication_expression",
+    "membership_expression",
+    "power_expression",
+    "regex_find_expression",
+    "regex_match_expression",
+    "spaceship_expression",
+];
+
+/// `a.b` and its variants. Which one it is stands in an `operator` leaf, left out for the dot.
+const MEMBER_KINDS: &[&str] = &[
+    "field_access",
+    "direct_field_access_expression",
+    "method_pointer_expression",
+    "method_reference_expression",
+    "safe_chain_direct_field_access_expression",
+    "safe_chain_dot_expression",
+    "safe_direct_field_access_expression",
+    "safe_navigation_expression",
+    "spread_direct_field_access_expression",
+    "spread_dot_expression",
+];
+
+const TYPE_KINDS: &[&str] = &[
+    "array_type",
+    "generic_type",
+    "multi_type",
+    "qualified_type",
     "type_identifier",
-    "integral_type",
-    "floating_point_type",
-    "boolean_type",
+    "varargs_type",
 ];
 
-/// Expression kinds whose operator is an ANONYMOUS tree-sitter token. The shared SDK
-/// converter keeps named children only, so without this the operator vanished from the
-/// projection and from every structural hash (issue #4).
-const OPERATOR_KINDS: &[&str] = &[
-    "binary_expression",
-    "unary_expression",
-    "update_expression",
-    "range_expression",
-    "assignment_expression",
+const MODIFIERS: &[&str] = &[
+    "abstract",
+    "default",
+    "final",
+    "native",
+    "non-sealed",
+    "private",
+    "protected",
+    "public",
+    "sealed",
+    "static",
+    "strictfp",
+    "synchronized",
+    "transient",
+    "volatile",
 ];
 
-/// Anonymous tokens inside an operator-bearing expression that are layout, not operators.
-const NON_OPERATOR_TOKENS: &[&str] = &["(", ")", "[", "]", "{", "}", ",", ";"];
+/// Layout and separators. Every other unnamed token of an expression is an operator.
+const PUNCTUATION: &[&str] = &["(", ")", "[", "]", "{", "}", ",", ";", ".", ":", "->"];
 
-fn is_operator_token(parent_kind: &str, child: &tree_sitter::Node<'_>, source: &[u8]) -> bool {
-    if child.is_named() || !OPERATOR_KINDS.contains(&parent_kind) {
-        return false;
+/// Deepest node that keeps its children. What is below is one leaf that holds its tokens, because
+/// the host reads 128 levels of JSON and a node takes two of them.
+const MAX_NODE_DEPTH: usize = 60;
+
+/// The kind the engine knows for a kind of the grammar.
+fn projected_kind(node: Node<'_>, source: &[u8]) -> &'static str {
+    let kind = node.kind();
+    if BINARY_KINDS.contains(&kind) {
+        return "binary_expression";
     }
-    let text = child.utf8_text(source).unwrap_or("");
-    !text.trim().is_empty() && !NON_OPERATOR_TOKENS.contains(&text)
-}
-
-/// One kind for every method. The grammar parses `def greet(name) { ... }` as a
-/// `function_definition` whose body is a `closure`, but `String greet(String name) { ... }` as a
-/// `method_declaration` whose body is a `block`, and which rule a typed method gets depends on
-/// what surrounds it. Typing a `def` method then read as a deleted method plus an inserted
-/// one. Both are projected as `method_declaration` with a `block` body.
-fn projected_kind<'a>(node: tree_sitter::Node<'a>) -> &'a str {
-    match node.kind() {
-        "function_definition" => "method_declaration",
-        "closure"
-            if node.parent().is_some_and(|parent| {
-                parent.kind() == "function_definition"
-                    && parent.child_by_field_name("body") == Some(node)
-            }) =>
-        {
-            "block"
-        }
+    if MEMBER_KINDS.contains(&kind) {
+        return "field_access";
+    }
+    match kind {
+        "source_file" => "program",
+        "command_chain" => "method_invocation",
+        "unary_update_expression" => "update_expression",
+        "gstring_brace_interpolation" | "gstring_dollar_interpolation" => "string_interpolation",
+        "qualified_type" => "type_identifier",
+        "type_identifier" => match text_of(node, source) {
+            "byte" | "short" | "int" | "long" | "char" => "integral_type",
+            "float" | "double" => "floating_point_type",
+            "boolean" => "boolean_type",
+            "void" => "void_type",
+            _ => "type_identifier",
+        },
+        "number_literal" => number_kind(text_of(node, source)),
         kind => kind,
     }
 }
 
-/// `def` declares no type. Inside a class the grammar reads it as a `type_identifier`, so
-/// `def size = 3` -> `int size = 3` was `Update type_identifier('def') -> integral_type('int')`;
-/// at the top level it is an anonymous token and never kept. Dropped everywhere, so a declared
-/// type added to a `def` declaration is an added type on every form.
-fn is_def_keyword(node: &tree_sitter::Node<'_>, source: &[u8]) -> bool {
-    node.kind() == "type_identifier" && node.utf8_text(source) == Ok("def")
+fn number_kind(text: &str) -> &'static str {
+    let lower = text.to_ascii_lowercase();
+    if lower.starts_with("0x") {
+        "hex_integer_literal"
+    } else if lower.starts_with("0b") {
+        "binary_integer_literal"
+    } else if lower.contains(['.', 'e']) || lower.ends_with(['f', 'd']) {
+        "decimal_floating_point_literal"
+    } else if lower.len() > 1 && lower.starts_with('0') && lower.as_bytes()[1].is_ascii_digit() {
+        "octal_integer_literal"
+    } else {
+        "decimal_integer_literal"
+    }
 }
 
-/// Tree-sitter -> CstNode, identical to the SDK's `ts_convert::node_to_cst` (named
-/// children, 0-based rows, UTF-8 byte columns, text on leaves and literal kinds) except
-/// that operator tokens of `OPERATOR_KINDS` survive as `operator` leaves in source order.
-fn node_to_cst(node: tree_sitter::Node<'_>, source: &[u8]) -> CstNode {
-    let kind = node.kind();
-    if kind == "formal_parameters" && node.has_error() {
-        if let Some(rebuilt) = untyped_formal_parameters(node, source) {
-            return rebuilt;
+fn text_of<'a>(node: Node<'_>, source: &'a [u8]) -> &'a str {
+    node.utf8_text(source).unwrap_or("")
+}
+
+/// The tokens under `node`, comments and layout left out. Not recursive: it is what is used where
+/// a tree is too deep to walk.
+fn tokens(node: Node<'_>, source: &[u8]) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut cursor = node.walk();
+    loop {
+        let here = cursor.node();
+        // A string is one token: the spaces in it are part of its value.
+        let whole = here.child_count() == 0 || here.kind() == "string_literal";
+        if !TRIVIA.contains(&here.kind()) {
+            if whole {
+                let text = text_of(here, source).trim();
+                if !text.is_empty() {
+                    found.push(text.to_string());
+                }
+            } else if cursor.goto_first_child() {
+                continue;
+            }
+        }
+        loop {
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            if !cursor.goto_parent() {
+                return found;
+            }
         }
     }
-    let children: Vec<CstNode> = (0..node.child_count())
-        .filter_map(|i| node.child(i))
-        .filter_map(|child| {
-            if is_def_keyword(&child, source) {
-                None
-            } else if child.is_named() {
-                Some(node_to_cst(child, source))
-            } else if is_operator_token(kind, &child, source) {
-                Some(CstNode {
-                    node_type: "operator".to_string(),
-                    named: false,
-                    text: Some(child.utf8_text(source).unwrap_or("").to_string()),
-                    start_line: child.start_position().row as u32,
-                    start_col: child.start_position().column as u32,
-                    end_line: child.end_position().row as u32,
-                    end_col: child.end_position().column as u32,
-                    children: Vec::new(),
-                })
-            } else {
-                None
-            }
-        })
-        .collect();
+}
 
-    let keep_text =
-        children.is_empty() || intentumdiff_plugin_sdk::ts_convert::cst_literal_kind(kind);
-    let text = if keep_text {
-        Some(
-            node.utf8_text(source)
-                .unwrap_or("")
-                .chars()
-                .take(4096)
-                .collect(),
-        )
-    } else {
-        None
-    };
+fn is_name(byte: Option<&u8>) -> bool {
+    byte.is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$') || !b.is_ascii())
+}
 
-    CstNode {
-        node_type: projected_kind(node).to_string(),
-        named: node.is_named(),
-        text,
-        start_line: node.start_position().row as u32,
-        start_col: node.start_position().column as u32,
-        end_line: node.end_position().row as u32,
-        end_col: node.end_position().column as u32,
-        children,
+/// The tokens of `node` written as one line, with a space only between two words or after a comma.
+fn compact(node: Node<'_>, source: &[u8]) -> String {
+    let mut out = String::new();
+    for token in tokens(node, source) {
+        let two_words = is_name(out.as_bytes().last()) && is_name(token.as_bytes().first());
+        if two_words || out.ends_with([',', '?']) {
+            out.push(' ');
+        }
+        out.push_str(&token);
     }
+    out
 }
 
-/// (row, UTF-8 byte column) of byte `offset` in `source`.
-fn position_at(source: &[u8], offset: usize) -> (u32, u32) {
-    let before = &source[..offset];
-    let row = before.iter().filter(|b| **b == b'\n').count();
-    let line_start = before
-        .iter()
-        .rposition(|b| *b == b'\n')
-        .map_or(0, |i| i + 1);
-    (row as u32, (offset - line_start) as u32)
-}
-
-fn leaf(node_type: &str, source: &[u8], start: usize, end: usize) -> CstNode {
-    let (start_line, start_col) = position_at(source, start);
-    let (end_line, end_col) = position_at(source, end);
+/// A node over the span `from..to`.
+fn over(kind: &str, text: Option<String>, from: Node<'_>, to: Node<'_>) -> CstNode {
     CstNode {
-        node_type: node_type.to_string(),
+        node_type: kind.to_string(),
         named: true,
-        text: Some(String::from_utf8_lossy(&source[start..end]).into_owned()),
-        start_line,
-        start_col,
-        end_line,
-        end_col,
+        text,
+        start_line: from.start_position().row as u32,
+        start_col: from.start_position().column as u32,
+        end_line: to.end_position().row as u32,
+        end_col: to.end_position().column as u32,
         children: Vec::new(),
     }
 }
 
-/// tree-sitter-groovy 0.1.2 cannot parse untyped parameters, idiomatic Groovy: `(a, b)` comes
-/// out as ONE `formal_parameter` (type `a`, an ERROR, name `b`) and `(name)` as a bare ERROR,
-/// so the first parameter vanished and renames were misreported (core playground sweep).
-/// Rebuild the list from its source: split at top-level commas, and per parameter take the last
-/// word before any `=` default as the name and the words before it (minus modifiers and
-/// annotations) as the type. None when the text is not a plain parenthesised list.
-fn untyped_formal_parameters(node: tree_sitter::Node<'_>, source: &[u8]) -> Option<CstNode> {
-    let (start, end) = (node.start_byte(), node.end_byte());
-    let text = std::str::from_utf8(&source[start..end]).ok()?;
-    if !(text.starts_with('(') && text.ends_with(')')) {
-        return None;
-    }
-    // Top-level segments of the inside, as byte ranges into `source`.
-    // `<`/`>` nest only in a declaration's type (`Map<K, V>`); in a default value they are
-    // comparisons (`b = x < 1`) and must not hide the next comma.
-    let mut segments = Vec::new();
-    let (mut depth, mut quote, mut seg_start, mut in_default) = (0i32, None::<char>, 1usize, false);
-    let mut default_generics = 0i32;
-    let bytes = text.as_bytes();
-    for (i, ch) in text.char_indices().skip(1) {
-        if i == text.len() - 1 {
-            segments.push((start + seg_start, start + i));
-            break;
-        }
-        let prev = bytes[i - 1];
-        let next = bytes.get(i + 1).copied().unwrap_or(b' ');
-        match (quote, ch) {
-            (Some(q), c) if c == q => quote = None,
-            (Some(_), _) => {}
-            (None, '"' | '\'') => quote = Some(ch),
-            (None, '(' | '[' | '{') => depth += 1,
-            (None, ')' | ']' | '}') => depth -= 1,
-            (None, '<') if !in_default => depth += 1,
-            (None, '>') if !in_default => depth -= 1,
-            // In a default value `<` opens type arguments only when it hugs a type name and
-            // starts one (`HashMap<String, V>`, `ArrayList<>`); `x < 1` stays a comparison.
-            (None, '<')
-                if prev.is_ascii_alphanumeric()
-                    && (next.is_ascii_uppercase() || matches!(next, b'?' | b'>'))
-                    && closes_type_arguments(&bytes[i + 1..]) =>
-            {
-                depth += 1;
-                default_generics += 1;
-            }
-            (None, '>') if default_generics > 0 => {
-                depth -= 1;
-                default_generics -= 1;
-            }
-            (None, '=')
-                if depth == 0 && next != b'=' && !matches!(prev, b'=' | b'!' | b'<' | b'>') =>
-            {
-                in_default = true
-            }
-            (None, ',') if depth == 0 => {
-                segments.push((start + seg_start, start + i));
-                seg_start = i + 1;
-                in_default = false;
-                default_generics = 0;
-            }
-            _ => {}
-        }
-    }
-    let mut parameters = Vec::new();
-    for (seg_start, seg_end) in segments {
-        let segment = std::str::from_utf8(&source[seg_start..seg_end]).ok()?;
-        let declaration = segment.split('=').next().unwrap_or("");
-        // Words with their byte offsets inside the segment.
-        let mut words = Vec::new();
-        let mut word_start = None;
-        for (i, ch) in declaration.char_indices().chain([(declaration.len(), ' ')]) {
-            match (word_start, ch.is_whitespace()) {
-                (None, false) => word_start = Some(i),
-                (Some(w), true) => {
-                    words.push((w, i));
-                    word_start = None;
-                }
-                _ => {}
-            }
-        }
-        let words: Vec<(usize, usize)> = words
-            .into_iter()
-            .filter(|(a, b)| {
-                let w = &declaration[*a..*b];
-                !w.starts_with('@') && w != "final"
-            })
-            .collect();
-        let Some(&(name_start, name_end)) = words.last() else {
-            if segment.trim().is_empty() {
-                continue;
-            }
-            return None;
-        };
-        let name = declaration[name_start..name_end].trim_start_matches("...");
-        if name.is_empty()
-            || !name
-                .chars()
-                .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
-        {
-            return None;
-        }
-        let name_start = name_end - name.len();
-        let mut children = Vec::new();
-        if let (Some(&(type_start, _)), true) = (words.first(), words.len() > 1) {
-            let type_end = words[words.len() - 2].1;
-            children.push(leaf(
-                "type_identifier",
-                source,
-                seg_start + type_start,
-                seg_start + type_end,
-            ));
-        }
-        children.push(leaf(
-            "identifier",
-            source,
-            seg_start + name_start,
-            seg_start + name_end,
-        ));
-        let first = words.first().map_or(name_start, |w| w.0);
-        // A default value keeps the grammar's own expression nodes, so changing it still
-        // changes the parameter (`b = 1` -> `b = 2`).
-        let mut parameter_end = seg_start + name_end;
-        if let Some(eq) = segment.find('=') {
-            let (lo, hi) = (seg_start + eq + 1, seg_end);
-            let before = children.len();
-            nodes_within(node, lo, hi, source, &mut children);
-            if children.len() == before && !segment[eq + 1..].trim().is_empty() {
-                let trimmed = segment[eq + 1..].trim();
-                let offset = eq + 1 + segment[eq + 1..].find(trimmed).unwrap_or(0);
-                children.push(leaf(
-                    "expression",
-                    source,
-                    seg_start + offset,
-                    seg_start + offset + trimmed.len(),
-                ));
-            }
-            parameter_end = seg_start + segment.trim_end().len();
-        }
-        let mut parameter = leaf("formal_parameter", source, seg_start + first, parameter_end);
-        parameter.text = None;
-        parameter.children = children;
-        parameters.push(parameter);
-    }
-    let mut list = leaf("formal_parameters", source, start, end);
-    list.text = None;
-    list.children = parameters;
-    Some(list)
+fn leaf(kind: &str, text: impl Into<String>, node: Node<'_>) -> CstNode {
+    over(kind, Some(text.into()), node, node)
 }
 
-/// Whether the text after a `<` closes as type arguments: a matching `>` reached through only
-/// names, `,`, `.`, `?`, `[]`, spaces and nested `<...>`. `x<MAX, int c = 2` meets `=` first, so it
-/// is a comparison.
-fn closes_type_arguments(rest: &[u8]) -> bool {
-    let mut depth = 1;
-    for &b in rest {
-        match b {
-            b'<' => depth += 1,
-            b'>' => {
-                depth -= 1;
-                if depth == 0 {
-                    return true;
-                }
-            }
-            b'_' | b',' | b'.' | b'?' | b'[' | b']' | b' ' | b'\t' => {}
-            b if b.is_ascii_alphanumeric() => {}
-            _ => return false,
-        }
-    }
-    false
+fn field_text(node: Node<'_>, field: &str, source: &[u8]) -> Option<String> {
+    Some(compact(node.child_by_field_name(field)?, source))
 }
 
-/// The outermost named, error-free nodes under `node` lying wholly inside `lo..hi`.
-fn nodes_within(
-    node: tree_sitter::Node<'_>,
-    lo: usize,
-    hi: usize,
-    source: &[u8],
-    out: &mut Vec<CstNode>,
-) {
-    for child in (0..node.named_child_count()).filter_map(|i| node.named_child(i)) {
-        if child.end_byte() <= lo || child.start_byte() >= hi {
-            continue;
+/// What the node is called. `None` for a node that has no name of its own.
+fn name_of(node: Node<'_>, source: &[u8]) -> Option<String> {
+    let kind = node.kind();
+    if BINARY_KINDS.contains(&kind)
+        || matches!(
+            kind,
+            "unary_expression"
+                | "update_expression"
+                | "unary_update_expression"
+                | "range_expression"
+        )
+    {
+        return operator(node).map(|op| text_of(op, source).to_string());
+    }
+    if TYPE_KINDS.contains(&kind) {
+        return Some(compact(node, source));
+    }
+    if MEMBER_KINDS.contains(&kind) {
+        return member_name(node).map(|name| compact(name, source));
+    }
+    match kind {
+        // `true` is an unnamed token inside its literal.
+        "boolean_literal" | "null_literal" => Some(text_of(node, source).to_string()),
+        "string_literal" => Some(string_text(node, source)),
+        "gstring_brace_interpolation" => Some(compact(node, source)),
+        "command_chain" => callee_name(node.child_by_field_name("receiver")?, source),
+        "method_invocation" => callee_name(node.child_by_field_name("function")?, source),
+        "assignment_expression" => field_text(node, "left", source),
+        "object_creation_expression" | "cast_expression" | "parenthesized_type_cast" => {
+            field_text(node, "type", source)
         }
-        if child.start_byte() >= lo
-            && child.end_byte() <= hi
-            && !child.is_error()
-            && !child.has_error()
-        {
-            out.push(node_to_cst(child, source));
-        } else {
-            nodes_within(child, lo, hi, source, out);
-        }
+        "map_entry" | "named_argument" => field_text(node, "key", source),
+        "labeled_statement" => field_text(node, "label", source),
+        "for_in_statement" => field_text(node, "variable", source),
+        "field_declaration" | "local_variable_declaration" => field_text(node, "name", source)
+            .or_else(|| {
+                let first = children(node)
+                    .into_iter()
+                    .find(|c| c.kind() == "variable_declarator")?;
+                field_text(first, "name", source)
+            }),
+        _ => field_text(node, "name", source),
     }
 }
 
-/// The operator text of an operator-bearing expression (its first `operator` leaf).
-fn operator_label(node: &CstNode) -> Option<String> {
-    if !OPERATOR_KINDS.contains(&node.node_type.as_str()) {
-        return None;
+/// The source of a string, with the code in its `${...}` written on one line.
+fn string_text(node: Node<'_>, source: &[u8]) -> String {
+    let mut out = String::new();
+    let mut at = node.start_byte();
+    for part in children(node) {
+        if part.kind() == "gstring_brace_interpolation" {
+            out.push_str(&String::from_utf8_lossy(&source[at..part.start_byte()]));
+            out.push_str(&compact(part, source));
+            at = part.end_byte();
+        }
     }
-    node.children
+    out.push_str(&String::from_utf8_lossy(&source[at..node.end_byte()]));
+    out
+}
+
+fn callee_name(callee: Node<'_>, source: &[u8]) -> Option<String> {
+    match callee.kind() {
+        "identifier" => Some(text_of(callee, source).to_string()),
+        kind if MEMBER_KINDS.contains(&kind) => {
+            member_name(callee).map(|name| compact(name, source))
+        }
+        _ => None,
+    }
+}
+
+fn member_name(node: Node<'_>) -> Option<Node<'_>> {
+    ["property", "field", "method", "name"]
         .iter()
-        .find(|c| c.node_type == "operator")
-        .map(|c| c.text_or_empty().to_string())
+        .find_map(|field| node.child_by_field_name(field))
 }
 
-fn is_semantic(node_type: &str) -> bool {
-    SEMANTIC_TYPES.contains(&node_type)
+fn children(node: Node<'_>) -> Vec<Node<'_>> {
+    let mut cursor = node.walk();
+    node.children(&mut cursor)
+        .filter(|child| !TRIVIA.contains(&child.kind()))
+        .collect()
 }
 
-fn label_for(node: &CstNode) -> String {
-    if node.is_leaf() {
-        return node.text_or_empty().to_string();
+fn operator(node: Node<'_>) -> Option<Node<'_>> {
+    children(node)
+        .into_iter()
+        .find(|c| !c.is_named() && !PUNCTUATION.contains(&c.kind()))
+}
+
+fn has_operators(kind: &str) -> bool {
+    BINARY_KINDS.contains(&kind)
+        || MEMBER_KINDS.contains(&kind)
+        || matches!(
+            kind,
+            "assignment_expression"
+                | "range_expression"
+                | "unary_expression"
+                | "unary_update_expression"
+                | "update_expression"
+        )
+}
+
+/// Whether `node` stands where a statement does. The grammar puts `println a` there directly, but
+/// `println(a)` in an `expression_statement`.
+fn is_statement(node: Node<'_>) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    match parent.kind() {
+        "source_file" | "block" | "closure" | "labeled_statement" => true,
+        "switch_case" => parent.child_by_field_name("value") != Some(node),
+        "switch_default" => true,
+        "if_statement" | "while_statement" | "do_while_statement" => {
+            parent.child_by_field_name("condition") != Some(node)
+        }
+        "for_statement" | "for_in_statement" | "switch_arrow_case" => {
+            parent.child_by_field_name("body") == Some(node)
+        }
+        _ => false,
     }
-    // Literal containers label with their captured source text (SDK-shared, issue #47).
-    if let Some(label) = intentumdiff_plugin_sdk::ts_convert::literal_label(node) {
-        return label;
+}
+
+/// Tree-sitter to [`CstNode`], in the shape and with the names that the engine knows. The `text` of
+/// every node is its label. An inner node is hashed by its label and its children.
+fn project(node: Node<'_>, source: &[u8], depth: usize) -> CstNode {
+    if node.kind() == "command_chain" && is_statement(node) {
+        let mut statement = leaf("expression_statement", "expression_statement", node);
+        statement.children = vec![project_node(node, source, depth + 1)];
+        return statement;
     }
-    if node.node_type != "assignment_expression" {
-        if let Some(op) = operator_label(node) {
-            return op;
-        }
+    project_node(node, source, depth)
+}
+
+fn project_node(node: Node<'_>, source: &[u8], depth: usize) -> CstNode {
+    let kind = node.kind();
+    let projected = projected_kind(node, source);
+    if depth >= MAX_NODE_DEPTH && node.child_count() > 0 {
+        return leaf(projected, compact(node, source), node);
     }
-    match node.node_type.as_str() {
-        "class_declaration"
-        | "interface_declaration"
-        | "enum_declaration"
-        | "annotation_type_declaration"
-        | "trait_declaration" => {
-            for child in &node.children {
-                if child.node_type == "identifier" || child.node_type == "type_identifier" {
-                    return child.text_or_empty().to_string();
+    match kind {
+        // Paths are one name. An import also says what it takes from the path, and as what.
+        "import_declaration" | "package_declaration" => {
+            let mut out = leaf(projected, "", node);
+            out.children = children(node)
+                .into_iter()
+                .filter(|c| c.kind() == "annotation")
+                .map(|c| project(c, source, depth + 1))
+                .collect();
+            let mut text = String::new();
+            for part in children(node) {
+                if matches!(part.kind(), "annotation" | "import" | "package" | ";") {
+                    continue;
                 }
+                let part = compact(part, source);
+                if is_name(text.as_bytes().last()) && is_name(part.as_bytes().first()) {
+                    text.push(' ');
+                }
+                text.push_str(&part);
             }
+            out.text = Some(text);
+            return out;
         }
-        "method_declaration" | "constructor_declaration" => {
-            for child in &node.children {
-                if child.node_type == "identifier" || child.node_type == "method_name" {
-                    return child.text_or_empty().to_string();
-                }
-            }
+        "qualified_name" => return leaf("identifier", compact(node, source), node),
+        // The grammar's token for the name in `"$name"` starts at the `$`.
+        "gstring_dollar_interpolation" => {
+            let text = text_of(node, source);
+            let mut out = leaf(projected, text, node);
+            let mut name = leaf("identifier", text.trim_start_matches('$'), node);
+            name.start_col += 1;
+            out.children = vec![name];
+            return out;
         }
-        "field_declaration" | "variable_declaration" | "local_variable_declaration" => {
-            for child in &node.children {
-                if child.node_type == "variable_declarator" {
-                    for gc in &child.children {
-                        if gc.node_type == "identifier" {
-                            return gc.text_or_empty().to_string();
-                        }
-                    }
-                }
-                if child.node_type == "identifier" {
-                    return child.text_or_empty().to_string();
-                }
-            }
-        }
-        "method_call" | "method_invocation" => {
-            for child in &node.children {
-                if child.node_type == "identifier" || child.node_type == "method_name" {
-                    return child.text_or_empty().to_string();
-                }
-            }
+        "qualified_type" | "quoted_identifier" | "wildcard" => {
+            return leaf(projected, compact(node, source), node)
         }
         _ => {}
     }
-    for child in &node.children {
-        if child.node_type == "identifier" {
-            return child.text_or_empty().to_string();
+
+    let mut out = leaf(projected, "", node);
+    let mut callee = None;
+    match kind {
+        "command_chain" => callee = node.child_by_field_name("receiver"),
+        "method_invocation" => callee = node.child_by_field_name("function"),
+        _ => {}
+    }
+    let declares = kind.ends_with("_declaration") || kind == "formal_parameter";
+    // `name = value` of a declaration with one variable, which the grammar gives no node.
+    let name = (kind == "local_variable_declaration")
+        .then(|| node.child_by_field_name("name"))
+        .flatten();
+    let mut modifiers: Option<(Node<'_>, Node<'_>, String)> = None;
+    let mut arguments: Vec<(Node<'_>, CstNode)> = Vec::new();
+    for child in children(node) {
+        let is_modifier = declares && !child.is_named() && MODIFIERS.contains(&child.kind());
+        if is_modifier {
+            modifiers = Some(match modifiers.take() {
+                None => (child, child, child.kind().to_string()),
+                Some((from, _, text)) => (from, child, format!("{text} {}", child.kind())),
+            });
+            continue;
+        }
+        if let Some((from, to, text)) = modifiers.take() {
+            out.children.push(over("modifiers", Some(text), from, to));
+        }
+        if !child.is_named() {
+            if has_operators(kind) && !PUNCTUATION.contains(&child.kind()) {
+                out.children
+                    .push(leaf("operator", text_of(child, source), child));
+            }
+        } else if child.kind() == "string_fragment" {
+            // The label of the string holds it.
+        } else if callee == Some(child) && MEMBER_KINDS.contains(&child.kind()) {
+            // `a.b(c)`: the parts of `a.b` belong to the call, as in the Java grammar.
+            let member = project(child, source, depth);
+            out.children.extend(member.children);
+        } else if kind == "command_chain" && callee != Some(child) {
+            arguments.push((child, project(child, source, depth + 2)));
+        } else if name == Some(child) {
+            let last = node.child_by_field_name("value").unwrap_or(child);
+            let mut declarator = over("variable_declarator", None, child, last);
+            declarator.text = Some(compact(child, source));
+            declarator.children = vec![project(child, source, depth + 2)];
+            if last != child {
+                declarator.children.push(project(last, source, depth + 2));
+            }
+            out.children.push(declarator);
+        } else if name.is_some() && node.child_by_field_name("value") == Some(child) {
+            // Already in the declarator.
+        } else {
+            out.children.push(project(child, source, depth + 1));
         }
     }
-    node.node_type.clone()
+    // `println a, b` is the call `println(a, b)`.
+    if let (Some((from, _)), Some((to, _))) = (arguments.first(), arguments.last()) {
+        let mut list = over(
+            "argument_list",
+            Some("argument_list".to_string()),
+            *from,
+            *to,
+        );
+        list.children = arguments
+            .into_iter()
+            .map(|(_, argument)| argument)
+            .collect();
+        out.children.push(list);
+    }
+    out.text = Some(match name_of(node, source) {
+        Some(name) => name,
+        None if node.child_count() == 0 => text_of(node, source).to_string(),
+        None => projected.to_string(),
+    });
+    out
+}
+
+fn label_for(node: &CstNode) -> String {
+    node.text_or_empty().to_string()
 }
 
 fn is_class_like(node_type: &str) -> bool {
@@ -533,6 +489,7 @@ fn is_class_like(node_type: &str) -> bool {
             | "interface_declaration"
             | "enum_declaration"
             | "annotation_type_declaration"
+            | "record_declaration"
             | "trait_declaration"
     )
 }
@@ -541,146 +498,101 @@ fn is_method_like(node_type: &str) -> bool {
     matches!(node_type, "method_declaration" | "constructor_declaration")
 }
 
-fn convert(
-    node: &CstNode,
-    id_prefix: &str,
-    parent_class: Option<&str>,
-    memo: &mut std::collections::HashMap<usize, String>,
-) -> Option<SemanticNode> {
-    convert_semantic_classed(
-        node,
-        id_prefix,
-        parent_class,
-        memo,
-        &|t| TRIVIA.contains(&t),
-        &is_semantic,
-        &is_class_like,
-        &is_method_like,
-        &label_for,
-    )
-}
-
-use intentumdiff_plugin_sdk::ts_convert::convert_semantic_classed;
-
-/// Deepest tree-sitter tree the recursive CST conversion will walk. Some inputs nest one
-/// level per character or line (`[[[[`, `((((`), and a few thousand levels overflow the
-/// stack, which in the Wasm sandbox is a trap rather than an error. Real files nest far less.
-const MAX_TREE_DEPTH: usize = 256;
-
-/// Deepest JSON nesting the host reads back from a plugin (serde_json's default recursion
-/// limit). A deeper tree is reported as an error envelope instead of output the host rejects.
-const MAX_OUTPUT_JSON_DEPTH: usize = 128;
-
 fn error_envelope(message: &str) -> String {
     serde_json::json!({ "error": message }).to_string()
 }
 
-/// Depth of the tree-sitter tree, measured without recursion.
-fn tree_depth(root: tree_sitter::Node<'_>) -> usize {
-    let mut cursor = root.walk();
-    let (mut depth, mut max) = (1usize, 1usize);
+/// Where the grammar first failed to read the source. Not recursive, as the tree may be deep.
+fn first_error(root: Node<'_>) -> Option<Node<'_>> {
+    let mut node = root;
     loop {
+        if node.is_error() || node.is_missing() {
+            return Some(node);
+        }
+        node = (0..node.child_count())
+            .filter_map(|i| node.child(i))
+            .find(|child| child.has_error() || child.is_missing())?;
+    }
+}
+
+/// `source` with the block comments that stand between two tokens of one line written as spaces, or
+/// `None` when it has none. To Groovy they are spaces, but the grammar does not see that
+/// `agent /* here */ any` is a command. No position changes.
+fn without_inline_comments(root: Node<'_>, source: &str) -> Option<String> {
+    let mut out = source.as_bytes().to_vec();
+    let mut changed = false;
+    let mut cursor = root.walk();
+    loop {
+        let node = cursor.node();
+        if node.kind() == "block_comment"
+            && node.start_position().row == node.end_position().row
+            && !matches!(out.get(node.end_byte()), None | Some(b'\n' | b'\r'))
+        {
+            out[node.byte_range()].fill(b' ');
+            changed = true;
+        }
         if cursor.goto_first_child() {
-            depth += 1;
-            max = max.max(depth);
             continue;
         }
-        loop {
-            if cursor.goto_next_sibling() {
-                break;
-            }
+        while !cursor.goto_next_sibling() {
             if !cursor.goto_parent() {
-                return max;
-            }
-            depth -= 1;
-        }
-    }
-}
-
-/// Nesting depth of serialised JSON (strings skipped).
-fn json_depth(text: &str) -> usize {
-    let (mut depth, mut max, mut in_string, mut escaped) = (0usize, 0usize, false, false);
-    for byte in text.bytes() {
-        if in_string {
-            match byte {
-                _ if escaped => escaped = false,
-                b'\\' => escaped = true,
-                b'"' => in_string = false,
-                _ => {}
-            }
-        } else {
-            match byte {
-                b'"' => in_string = true,
-                b'[' | b'{' => {
-                    depth += 1;
-                    max = max.max(depth);
-                }
-                b']' | b'}' => depth = depth.saturating_sub(1),
-                _ => {}
+                return changed.then(|| String::from_utf8(out).ok()).flatten();
             }
         }
     }
-    max
-}
-
-fn bounded_output(json: String) -> String {
-    let depth = json_depth(&json);
-    if depth > MAX_OUTPUT_JSON_DEPTH {
-        return error_envelope(&format!(
-            "Groovy semantic tree nests {depth} JSON levels deep (limit {MAX_OUTPUT_JSON_DEPTH})"
-        ));
-    }
-    json
 }
 
 fn parse_source(source: &str) -> Result<CstNode, String> {
     let mut parser = tree_sitter::Parser::new();
-    let lang = tree_sitter_groovy::LANGUAGE.into();
     parser
-        .set_language(&lang)
+        .set_language(&dekobon_tree_sitter_groovy::LANGUAGE.into())
         .map_err(|_| "Failed to load groovy grammar".to_string())?;
-    let tree = parser
+    let mut tree = parser
         .parse(source, None)
         .ok_or_else(|| "Parse failed".to_string())?;
-    let depth = tree_depth(tree.root_node());
-    if depth > MAX_TREE_DEPTH {
+    let blanked = without_inline_comments(tree.root_node(), source);
+    let source = blanked.as_deref().unwrap_or(source);
+    if blanked.is_some() {
+        tree = parser
+            .parse(source, None)
+            .ok_or_else(|| "Parse failed".to_string())?;
+    }
+    let root = tree.root_node();
+    // Part of a tree would hide the edits in the part that was not read, so say that the file
+    // cannot be read, and where. The message quotes nothing from the source.
+    if root.has_error() {
+        let at = first_error(root).unwrap_or(root).start_position();
         return Err(format!(
-            "Groovy syntax tree nests {depth} levels deep (limit {MAX_TREE_DEPTH})"
+            "Groovy syntax not understood at line {}, column {}",
+            at.row + 1,
+            at.column + 1
         ));
     }
-    Ok(node_to_cst(tree.root_node(), source.as_bytes()))
-}
-
-/// The tree for empty or whitespace-only input: the grammar's root with no children. The
-/// SDK conformance suite requires a real tree here, not an error envelope.
-fn empty_root(root: &CstNode) -> SemanticNode {
-    SemanticNodeBuilder::new(
-        "0",
-        &root.node_type,
-        &root.node_type,
-        root.start_line,
-        root.start_col,
-        root.end_line,
-        root.end_col,
-        "",
-    )
-    .build()
+    Ok(project(root, source.as_bytes(), 0))
 }
 
 fn process_impl(source: &str) -> String {
-    let root: CstNode = match parse_source(source) {
-        Ok(n) => n,
-        Err(e) => return error_envelope(&e),
+    let root = match parse_source(source) {
+        Ok(root) => root,
+        Err(error) => return error_envelope(&error),
     };
-    let mut memo: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
-    let sem = match convert(&root, "0", None, &mut memo) {
-        Some(n) => n,
-        None if source.trim().is_empty() => empty_root(&root),
-        None => return r#"{"error":"Empty semantic tree"}"#.to_string(),
-    };
-    match serde_json::to_string(&sem) {
-        Ok(s) => bounded_output(s),
-        Err(e) => format!(r#"{{"error":"Serialisation error: {}"}}"#, e),
+    let mut memo = std::collections::HashMap::new();
+    let tree = convert_semantic_classed_with(
+        &root,
+        "0",
+        None,
+        &mut memo,
+        &|_| false,
+        &|_| true,
+        &is_class_like,
+        &is_method_like,
+        &label_for,
+        &HashOptions::IDENTITY,
+    );
+    match tree.map(|tree| serde_json::to_string(&tree)) {
+        Some(Ok(json)) => json,
+        Some(Err(error)) => error_envelope(&format!("Serialisation error: {error}")),
+        None => error_envelope("Empty semantic tree"),
     }
 }
 
@@ -1105,6 +1017,122 @@ mod tests {
         }
     }
 
+    fn labels(src: &str) -> Vec<(String, String)> {
+        shape(src)
+    }
+
+    fn differ(old: &str, new: &str) {
+        assert_ne!(labels(old), labels(new), "{old} and {new} read the same");
+    }
+
+    /// Found with generated edits: a literal whose only child is an unnamed token was labelled
+    /// `boolean_literal`, so `true` -> `false` in an `if` was called equivalent.
+    #[test]
+    fn a_word_or_operator_that_changes_is_in_a_label() {
+        for (old, new) in [
+            ("if (a) { return true }", "if (a) { return false }"),
+            ("a instanceof B", "a !instanceof B"),
+            ("a in b", "a !in b"),
+            ("a?.b", "a.b"),
+            ("a*.b", "a.b"),
+            ("a.@b", "a.b"),
+            ("a.&b", "a.b"),
+            ("a ?: b", "a && b"),
+            ("a == b", "a === b"),
+            ("a =~ b", "a ==~ b"),
+            ("a..b", "a..<b"),
+            ("a <=> b", "a <= b"),
+            ("x += 1", "x -= 1"),
+            ("++x", "--x"),
+            ("static int x = 1", "final int x = 1"),
+            ("class A { private int x }", "class A { public int x }"),
+            ("import a.b", "import static a.b"),
+            ("import a.b", "import a.b.*"),
+            ("import a.b", "import a.b as c"),
+            ("List<? extends A> x = b", "List<? super A> x = b"),
+            ("int[] x = b", "int[][] x = b"),
+            ("f 1, 2", "f 2, 1"),
+            ("x = /a b/", "x = /a  b/"),
+            ("x = \"${a} b\"", "x = \"${a}  b\""),
+        ] {
+            differ(old, new);
+        }
+    }
+
+    /// Text of a script that Groovy reads the same, so the review must stay empty.
+    #[test]
+    fn layout_and_comments_change_no_label() {
+        for (old, new) in [
+            ("f(a, b)", "f(a,\n    b)"),
+            ("x = \"${f(a, b)}\"", "x = \"${f( a,\n   b )}\""),
+            (
+                "Map<String,Integer> m = [:]",
+                "Map< String, /* k */ Integer > m = [:]",
+            ),
+            ("def f() { a }", "def f() {\n    // note\n    a /* b */\n}"),
+            ("println a, b", "println  a,\n  b"),
+            // The grammar alone reads these as two statements.
+            ("agent any", "agent /* note */ any"),
+            ("a.b 'x', c: 1", "a.b /* é */ 'x', /* d */ c: 1"),
+        ] {
+            assert_eq!(labels(old), labels(new), "{old} and {new}");
+            assert_eq!(tree(old)["structural_hash"], tree(new)["structural_hash"]);
+        }
+    }
+
+    /// `println a` and `println(a)` are the same call, also as a statement.
+    #[test]
+    fn a_command_is_a_call() {
+        assert_eq!(labels("println a, 1\n"), labels("println(a, 1)\n"));
+        assert_eq!(labels("if (x) println a\n"), labels("if (x) println(a)\n"));
+        assert_eq!(
+            labels("def y = foo.bar 1\n"),
+            labels("def y = foo.bar(1)\n")
+        );
+    }
+
+    #[test]
+    fn a_name_in_a_string_is_the_name_without_its_dollar() {
+        let f = all_facts("x = \"a $name\"\n");
+        assert!(has(&f, "identifier", "name", [0, 8, 0, 12]), "{f:?}");
+    }
+
+    /// Code of the kinds that the previous grammar could not read: 83 of 100 real files had some.
+    #[test]
+    fn common_groovy_is_read() {
+        for source in [
+            "class A extends B<C> {\n    private final List rows = []\n}\n",
+            "task run(type: Exec) {\n    commandLine 'a', 'b'\n}\n",
+            "dependencies {\n    implementation \"a:b:$v\"\n    api(project(':x')) { transitive = false }\n}\n",
+            "def \"adds two numbers\"() {\n    expect:\n    a + b == c\n\n    where:\n    a | b || c\n    1 | 2 || 3\n}\n",
+            "pipeline {\n    agent any\n    stages {\n        stage('Build') { steps { sh 'make' } }\n    }\n}\n",
+            "trait T<X> {\n    abstract void write(X x)\n}\n",
+            "def (a, b) = [1, 2]\n",
+            "x = y?.z ?: w*.v\n",
+            "try { a() } catch (IOException | Error e) { throw e }\n",
+        ] {
+            let out = process_impl(source);
+            assert!(!out.contains("\"error\""), "{source}\n{out}");
+        }
+    }
+
+    /// A part of a tree would hide the edits in the rest, so the file is reported as not read.
+    #[test]
+    fn a_syntax_error_is_an_error_that_quotes_no_source() {
+        let out = process_impl("def ok() {}\ndef broken( { secret\n");
+        let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let message = value["error"].as_str().expect("an error envelope");
+        assert!(message.contains("line 2"), "{message}");
+        assert!(!message.contains("secret"), "{message}");
+    }
+
+    #[test]
+    fn a_tree_that_is_too_deep_keeps_its_tokens() {
+        let nested = |inner: &str| format!("x = {}{inner}{}\n", "[".repeat(300), "]".repeat(300));
+        differ(&nested("a"), &nested("b"));
+        assert_eq!(labels(&nested("a")), labels(&nested(" /* c */ a ")));
+    }
+
     #[test]
     fn unary_and_update_operators_are_kept() {
         let f = all_facts("x = -a\ny++\n");
@@ -1135,6 +1163,36 @@ mod tests {
 #[cfg(test)]
 mod depth_limit_tests {
     use super::*;
+
+    /// Deepest JSON nesting the host reads back from a plugin (serde_json's default recursion
+    /// limit).
+    const MAX_OUTPUT_JSON_DEPTH: usize = 128;
+
+    /// Nesting depth of serialised JSON (strings skipped).
+    fn json_depth(text: &str) -> usize {
+        let (mut depth, mut max, mut in_string, mut escaped) = (0usize, 0usize, false, false);
+        for byte in text.bytes() {
+            if in_string {
+                match byte {
+                    _ if escaped => escaped = false,
+                    b'\\' => escaped = true,
+                    b'"' => in_string = false,
+                    _ => {}
+                }
+            } else {
+                match byte {
+                    b'"' => in_string = true,
+                    b'[' | b'{' => {
+                        depth += 1;
+                        max = max.max(depth);
+                    }
+                    b']' | b'}' => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+            }
+        }
+        max
+    }
 
     fn error_of(out: &str) -> Option<String> {
         let v: serde_json::Value = serde_json::from_str(out).expect("valid JSON");
