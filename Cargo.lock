@@ -68,6 +68,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "dekobon-tree-sitter-groovy"
+version = "0.9.0"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -148,10 +156,10 @@ dependencies = [
 name = "intentumdiff-groovy-parser"
 version = "0.1.0"
 dependencies = [
+ "dekobon-tree-sitter-groovy",
  "intentumdiff-plugin-sdk",
  "serde_json",
  "tree-sitter",
- "tree-sitter-groovy",
  "wit-bindgen",
 ]
 
@@ -352,14 +360,6 @@ dependencies = [
  "regex",
  "regex-syntax",
  "streaming-iterator",
- "tree-sitter-language",
-]
-
-[[package]]
-name = "tree-sitter-groovy"
-version = "0.1.2"
-dependencies = [
- "cc",
  "tree-sitter-language",
 ]
 
