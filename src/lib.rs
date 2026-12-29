@@ -194,12 +194,22 @@ fn compact(node: Node<'_>, source: &[u8]) -> String {
     let mut out = String::new();
     for token in tokens(node, source) {
         let two_words = is_name(out.as_bytes().last()) && is_name(token.as_bytes().first());
-        if two_words || out.ends_with([',', '?']) {
+        // `a - -b` is not `a--b`.
+        let two_signs = ['+', '-']
+            .iter()
+            .any(|s| out.ends_with(*s) && token.starts_with(*s));
+        if two_words || two_signs || out.ends_with([',', '?']) {
             out.push(' ');
         }
         out.push_str(&token);
     }
     out
+}
+
+/// The tokens of `node`, each apart from the next. For a node that is cut: this is then all that is
+/// known of it, and `a + ++b` is not `a++ + b`.
+fn apart(node: Node<'_>, source: &[u8]) -> String {
+    tokens(node, source).join(" ")
 }
 
 /// A node over the span `from..to`.
@@ -361,7 +371,7 @@ fn project_node(node: Node<'_>, source: &[u8], depth: usize) -> CstNode {
     let kind = node.kind();
     let projected = projected_kind(node, source);
     if depth >= MAX_NODE_DEPTH && node.child_count() > 0 {
-        return leaf(projected, compact(node, source), node);
+        return leaf(projected, apart(node, source), node);
     }
     match kind {
         // Paths are one name. An import also says what it takes from the path, and as what.
@@ -396,7 +406,7 @@ fn project_node(node: Node<'_>, source: &[u8], depth: usize) -> CstNode {
             out.children = vec![name];
             return out;
         }
-        "qualified_type" | "quoted_identifier" | "wildcard" => {
+        "dimensions" | "qualified_type" | "quoted_identifier" | "wildcard" => {
             return leaf(projected, compact(node, source), node)
         }
         _ => {}
@@ -409,7 +419,15 @@ fn project_node(node: Node<'_>, source: &[u8], depth: usize) -> CstNode {
         "method_invocation" => callee = node.child_by_field_name("function"),
         _ => {}
     }
-    let declares = kind.ends_with("_declaration") || kind == "formal_parameter";
+    let declares = kind.ends_with("_declaration")
+        || matches!(
+            kind,
+            "formal_parameter"
+                | "catch_formal_parameter"
+                | "closure_parameter"
+                | "for_in_statement"
+                | "resource"
+        );
     // `name = value` of a declaration with one variable, which the grammar gives no node.
     let name = (kind == "local_variable_declaration")
         .then(|| node.child_by_field_name("name"))
@@ -429,7 +447,9 @@ fn project_node(node: Node<'_>, source: &[u8], depth: usize) -> CstNode {
             out.children.push(over("modifiers", Some(text), from, to));
         }
         if !child.is_named() {
-            if has_operators(kind) && !PUNCTUATION.contains(&child.kind()) {
+            // `default -> a` does not go on to the next case, `default: a` does.
+            let is_arrow = kind == "switch_default" && child.kind() == "->";
+            if is_arrow || has_operators(kind) && !PUNCTUATION.contains(&child.kind()) {
                 out.children
                     .push(leaf("operator", text_of(child, source), child));
             }
@@ -1134,6 +1154,23 @@ mod tests {
             let out = process_impl(source);
             assert!(!out.contains("\"error\""), "{source}\n{out}");
         }
+    }
+
+    /// What is too deep is one label. It must not run two operators together.
+    #[test]
+    fn a_cut_tree_keeps_its_operators_apart() {
+        let nested = |inner: &str| format!("x = {}{inner}{}\n", "[".repeat(70), "]".repeat(70));
+        differ(&nested("a + ++b"), &nested("a++ + b"));
+        differ("x = new int[1][]\n", "x = new int[1][][]\n");
+    }
+
+    #[test]
+    fn a_word_or_arrow_without_a_node_is_kept() {
+        differ("for (final a in b) {}\n", "for (a in b) {}\n");
+        differ(
+            "switch (a) { default -> b() }\n",
+            "switch (a) { default: b() }\n",
+        );
     }
 
     /// The engine reviews what is outside of the `ERROR` nodes, and never calls such a file equivalent.
