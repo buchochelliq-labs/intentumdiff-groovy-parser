@@ -502,16 +502,44 @@ fn error_envelope(message: &str) -> String {
     serde_json::json!({ "error": message }).to_string()
 }
 
-/// Where the grammar first failed to read the source. Not recursive, as the tree may be deep.
-fn first_error(root: Node<'_>) -> Option<Node<'_>> {
-    let mut node = root;
+/// Put an `ERROR` leaf in `out` for every place that the grammar could not read and that has none.
+/// The engine never calls a file equivalent that has one, and reviews what is outside of them. A
+/// projection that leaves one out would make the review claim that it has seen all of the file.
+fn mark_errors(root: Node<'_>, out: &mut CstNode) {
+    if !root.has_error() {
+        return;
+    }
+    let place = |n: &CstNode| (n.start_line, n.start_col, n.end_line, n.end_col);
+    let marked: std::collections::HashSet<_> = out
+        .walk()
+        .filter(|n| n.node_type == "ERROR")
+        .map(place)
+        .collect();
+    let mut cursor = root.walk();
     loop {
-        if node.is_error() || node.is_missing() {
-            return Some(node);
+        let node = cursor.node();
+        // A missing token without a name is in no node: the node around it is what is known.
+        let hides_an_error = || {
+            let mut below = node.walk();
+            node.has_error()
+                && !node
+                    .children(&mut below)
+                    .any(|child| child.has_error() || child.is_missing())
+        };
+        if (node != root && (node.is_error() || node.is_missing())) || hides_an_error() {
+            let error = leaf("ERROR", "ERROR", node);
+            if !marked.contains(&place(&error)) {
+                out.children.push(error);
+            }
         }
-        node = (0..node.child_count())
-            .filter_map(|i| node.child(i))
-            .find(|child| child.has_error() || child.is_missing())?;
+        if node.has_error() && cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return;
+            }
+        }
     }
 }
 
@@ -558,17 +586,9 @@ fn parse_source(source: &str) -> Result<CstNode, String> {
             .ok_or_else(|| "Parse failed".to_string())?;
     }
     let root = tree.root_node();
-    // Part of a tree would hide the edits in the part that was not read, so say that the file
-    // cannot be read, and where. The message quotes nothing from the source.
-    if root.has_error() {
-        let at = first_error(root).unwrap_or(root).start_position();
-        return Err(format!(
-            "Groovy syntax not understood at line {}, column {}",
-            at.row + 1,
-            at.column + 1
-        ));
-    }
-    Ok(project(root, source.as_bytes(), 0))
+    let mut out = project(root, source.as_bytes(), 0);
+    mark_errors(root, &mut out);
+    Ok(out)
 }
 
 fn process_impl(source: &str) -> String {
@@ -1116,14 +1136,49 @@ mod tests {
         }
     }
 
-    /// A part of a tree would hide the edits in the rest, so the file is reported as not read.
+    /// The engine reviews what is outside of the `ERROR` nodes, and never calls such a file equivalent.
     #[test]
-    fn a_syntax_error_is_an_error_that_quotes_no_source() {
-        let out = process_impl("def ok() {}\ndef broken( { secret\n");
-        let value: serde_json::Value = serde_json::from_str(&out).unwrap();
-        let message = value["error"].as_str().expect("an error envelope");
-        assert!(message.contains("line 2"), "{message}");
-        assert!(!message.contains("secret"), "{message}");
+    fn what_cannot_be_read_is_an_error_node_beside_the_rest() {
+        fn collect(n: &serde_json::Value, out: &mut Vec<(String, String)>) {
+            let text = |key: &str| n[key].as_str().unwrap_or_default().to_string();
+            out.push((text("node_type"), text("label")));
+            for child in n["children"].as_array().into_iter().flatten() {
+                collect(child, out);
+            }
+        }
+        let nodes = |src: &str| {
+            let value: serde_json::Value = serde_json::from_str(&process_impl(src)).unwrap();
+            assert!(value.get("error").is_none(), "{value}");
+            let mut out = Vec::new();
+            collect(&value, &mut out);
+            out
+        };
+        let errors = |src: &str| nodes(src).iter().filter(|n| n.0 == "ERROR").count();
+        let source = "def first(int a) {\n    return a\n}\nclass Box extends Base {\n    def middle(int a) { return a > 0 ? a + 1 : \"x ${a.b}\" }\n}\ndef last() {\n    [1].collect { it * 2 }\n}\n";
+        assert_eq!(errors(source), 0);
+
+        let broken = nodes(&source.replace("a + 1", "a + ) 1"));
+        assert!(broken.iter().any(|n| n.0 == "ERROR"), "{broken:?}");
+        for name in ["first", "last"] {
+            assert!(broken.iter().any(|n| n.1 == name), "{name}: {broken:?}");
+        }
+
+        // Wherever the grammar fails, also in a part that the tree does not keep as it is.
+        for (at, _) in source.char_indices() {
+            for text in [
+                source[..at].to_string(),
+                format!("{} ) {}", &source[..at], &source[at..]),
+                format!("{} = {}", &source[..at], &source[at..]),
+            ] {
+                let mut parser = tree_sitter::Parser::new();
+                parser
+                    .set_language(&dekobon_tree_sitter_groovy::LANGUAGE.into())
+                    .unwrap();
+                if parser.parse(&text, None).unwrap().root_node().has_error() {
+                    assert!(errors(&text) > 0, "{text}");
+                }
+            }
+        }
     }
 
     #[test]
